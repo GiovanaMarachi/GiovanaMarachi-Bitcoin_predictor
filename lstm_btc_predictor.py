@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-import os  
+import os
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
@@ -11,49 +11,55 @@ import sys
 from pathlib import Path
 from datetime import datetime
 
+# ================== IMPORTAR CALLBACK PARA PARADA TEMPRANA ==================
+from tensorflow.keras.callbacks import EarlyStopping
+
 # ================== Rutas relativas al archivo actual ==================
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
-OUT_DIR  = BASE_DIR / "outputs"
-EXCEL_NAME = "20241201.xlsx"
+OUT_DIR = BASE_DIR / "outputs"
+CSV_NAME = "datos_cripto_unificados.csv"
 
 # --- Modo prueba (activar con SMOKE_TEST=1) ---
 SMOKE = os.getenv("SMOKE_TEST", "0") == "1"
 if SMOKE:
     # Dataset y parámetros mini para tests
     DATA_DIR = BASE_DIR / "tests" / "datasets"
-    EXCEL_NAME = "small.xlsx"
-    # forzar hiperparámetros pequeños para que el test sea rápido
+    CSV_NAME = "small.csv"
     seq_length = 10
     epochs = 3
     batch_size = 16
 else:
     # valores “normales” de producción/experimentos
     seq_length = 20
-    epochs = 50
+    epochs = 10
     batch_size = 64
 
-excel_file_path = DATA_DIR / EXCEL_NAME
-
+csv_file_path = DATA_DIR / CSV_NAME
 
 # ======= Crear carpeta de corrida (run_YYYYMMDD-HHMMSS) =======
 run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
 RUN_DIR = OUT_DIR / f"run_{run_id}"
 RUN_DIR.mkdir(parents=True, exist_ok=True)
 
-# ================== Cargar Excel ==================
-if not excel_file_path.exists():
-    print(f" No se encontró el Excel en: {excel_file_path}")
-    print("   (Asegúrate de que esté en bitcoin_predictor/data/)")
+
+# ================== Cargar CSV ==================
+if not csv_file_path.exists():
+    print(f" No se encontró el CSV en: {csv_file_path}")
+    print("  (Asegúrate de que esté en bitcoin_predictor/data/)")
     sys.exit(1)
 
 try:
-    # pip install openpyxl
-    df = pd.read_excel(excel_file_path, engine="openpyxl")
-    print(f" Excel leído: {excel_file_path}")
+    # 1. Leer el CSV, indicando el separador de columnas (;) y el de miles (,)
+    df = pd.read_csv(csv_file_path, sep=';', thousands=',')
+    
+    # 2. Convertir la columna 'timestamp' al formato de fecha y hora
+    if 'timestamp' in df.columns:
+        df['timestamp'] = pd.to_datetime(df['timestamp'])
+    
+    print(f" CSV leído: {csv_file_path}")
 except Exception as e:
-    print(f" Error al leer el Excel: {e}")
-    print("   Instala el lector:  pip install openpyxl")
+    print(f" Error al leer el CSV: {e}")
     sys.exit(1)
 
 # ================== Normalización de columnas ==================
@@ -63,7 +69,7 @@ df.columns = [str(c).strip().lower() for c in df.columns]
 alias_map = {
     "open": ["open", "apertura"],
     "high": ["high", "max", "alto"],
-    "low":  ["low", "min", "bajo"],
+    "low": ["low", "min", "bajo"],
     "close": ["close", "cierre", "closeprice", "precio_cierre"],
     "basevolume": ["basevolume", "volume", "volumen_base"],
     "usdtvolume": ["usdtvolume", "quotevolume", "volumen_usdt", "volumen_quote"]
@@ -78,9 +84,9 @@ def pick(target):
         f"Columnas encontradas: {list(df.columns)}"
     )
 
-open_col  = pick("open")
-high_col  = pick("high")
-low_col   = pick("low")
+open_col = pick("open")
+high_col = pick("high")
+low_col = pick("low")
 close_col = pick("close")
 basev_col = pick("basevolume")
 usdtv_col = pick("usdtvolume")
@@ -99,10 +105,6 @@ features = [open_col, high_col, low_col, close_col, basev_col, usdtv_col]
 data = df[features].values
 
 # ================== Parámetros ==================
-seq_length = 20
-epochs = 50
-batch_size = 64
-
 if len(data) < seq_length + 1:
     print(f" Muy pocos registros ({len(data)}). Se necesitan al menos {seq_length+1}.")
     sys.exit(1)
@@ -141,11 +143,20 @@ model = Sequential([
 
 model.compile(optimizer="adam", loss="mean_squared_error")
 
+# ================== CONFIGURAR PARADA TEMPRANA ==================
+early_stopping = EarlyStopping(
+    monitor="val_loss",
+    patience=10,
+    restore_best_weights=True
+)
+
+# ================== Entrenar con el callback ==================
 history = model.fit(
     X_train, y_train,
     epochs=epochs,
     batch_size=batch_size,
     validation_data=(X_test, y_test),
+    callbacks=[early_stopping],
     verbose=1
 )
 
@@ -154,7 +165,7 @@ model_path = RUN_DIR / "model.h5"
 model.save(model_path)
 
 # ================== Predicción y desescalado ==================
-predicted = model.predict(X_test)                 # (n_test, 1) en escala 0-1 (columna close)
+predicted = model.predict(X_test)
 
 # Desescalar close para predicción y verdad
 dummy_pred = np.zeros((len(predicted), len(features)))
@@ -170,15 +181,15 @@ eps = 1e-8
 # 1) Normalizado (0-1)
 y_true_norm = y_test.reshape(-1)
 y_pred_norm = predicted.reshape(-1)
-mae_norm  = mean_absolute_error(y_true_norm, y_pred_norm)
+mae_norm = mean_absolute_error(y_true_norm, y_pred_norm)
 rmse_norm = np.sqrt(mean_squared_error(y_true_norm, y_pred_norm))
 mape_norm = np.mean(np.abs((y_true_norm - y_pred_norm) / (np.abs(y_true_norm) + eps))) * 100
 precision_norm = 100 - mape_norm
 
-#  USD(desescalado)
+#  USD (desescalado)
 y_true_usd = real_prices.reshape(-1)
 y_pred_usd = predicted_prices.reshape(-1)
-mae_usd  = mean_absolute_error(y_true_usd, y_pred_usd)
+mae_usd = mean_absolute_error(y_true_usd, y_pred_usd)
 rmse_usd = np.sqrt(mean_squared_error(y_true_usd, y_pred_usd))
 mape_usd = np.mean(np.abs((y_true_usd - y_pred_usd) / (np.abs(y_true_usd) + eps))) * 100
 precision_usd = 100 - mape_usd
@@ -195,9 +206,9 @@ pd.DataFrame({
     "Precisión_usd (%)": [precision_usd],
 }).to_csv(metrics_path, index=False)
 print("\n Métricas:")
-print(f"   [Norm] MAE={mae_norm:.6f}  RMSE={rmse_norm:.6f}  MAPE={mape_norm:.4f}%  Precisión={precision_norm:.4f}%")
-print(f"   [USD ] MAE={mae_usd:.4f}   RMSE={rmse_usd:.4f}   MAPE={mape_usd:.4f}%   Precisión={precision_usd:.4f}%")
-print(f"   Guardadas en: {metrics_path}")
+print(f"  [Norm] MAE={mae_norm:.6f} RMSE={rmse_norm:.6f} MAPE={mape_norm:.4f}% Precisión={precision_norm:.4f}%")
+print(f"  [USD ] MAE={mae_usd:.4f}  RMSE={rmse_usd:.4f}  MAPE={mape_usd:.4f}%  Precisión={precision_usd:.4f}%")
+print(f"  Guardadas en: {metrics_path}")
 
 # ================== Gráficos (guardados en RUN_DIR) ==================
 pred_plot = RUN_DIR / "prediction.png"
@@ -230,9 +241,9 @@ hist_csv = RUN_DIR / "history.csv"
 pd.DataFrame(history.history).to_csv(hist_csv, index=False)
 
 print("\n Proceso completado.")
-print(f"   Carpeta de corrida: {RUN_DIR}")
-print(f"   Modelo:   {model_path}")
-print(f"   Gráficos: {pred_plot}")
-print(f"             {loss_plot}")
-print(f"   History:  {hist_csv}")
-print(f"   Métricas: {metrics_path}")
+print(f" Carpeta de corrida: {RUN_DIR}")
+print(f" Modelo:  {model_path}")
+print(f" Gráficos: {pred_plot}")
+print(f" Perdidos: {loss_plot}")
+print(f" History: {hist_csv}")
+print(f" Métricas: {metrics_path}")
